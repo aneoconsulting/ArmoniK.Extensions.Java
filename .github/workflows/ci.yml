@@ -144,6 +144,15 @@ jobs:
           override-worker-socket: tcp
           log-suffix: java-${{ matrix.tls }}-${{ matrix.mtls }}
 
+      # The whole cluster runs on one 4-CPU runner: up to 5 compute pods starting together starved the
+      # control plane, which kubelet restarted on a failed liveness probe while calls were in flight.
+      # The tests need no more than 2 pods, and one kept up spares them the scale-up from zero.
+      - name: Keep the compute plane between 1 and 2 pods
+        run: |
+          kubectl patch scaledobject javadynamic-compute-plane -n armonik --type merge \
+            -p '{"spec":{"minReplicaCount":1,"maxReplicaCount":2}}'
+          kubectl rollout status deployment/compute-plane-javadynamic -n armonik --timeout=180s
+
       - name: Point armonik.local at the ingress
         if: ${{ matrix.tls }}
         run: echo -e "$(kubectl get svc nginx -n armonik -o jsonpath={.status.loadBalancer.ingress[0].ip})\tarmonik.local" | sudo tee -a /etc/hosts

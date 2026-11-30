@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 ANEO (armonik@aneo.fr)
+ * Copyright (C) 2026 ANEO (armonik@aneo.fr)
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.

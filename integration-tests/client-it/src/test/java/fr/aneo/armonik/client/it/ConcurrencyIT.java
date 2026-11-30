@@ -30,8 +30,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -152,48 +154,71 @@ class ConcurrencyIT {
 
   /**
    * A slow listener in one session must not hold back the outputs of another session of the same
-   * client. Session B alone is timed first, then again while session A's listener sleeps 1 s per output.
+   * client. The client runs its listener calls on 2 threads, so that the outcome does not depend on
+   * the number of processors: session A's 40 outputs keep them busy for 20 s. Session B alone is timed
+   * first, then again while session A's listener sleeps 1 s per output.
    */
   @Test
   @Disabled("Fails while the sessions of a client share its listener threads: https://github.com/aneoconsulting/ArmoniK.Extensions.Java/issues/75")
   void a_slow_listener_of_one_session_does_not_delay_another_session() {
-    slowListenerNextTo(false);
-  }
-
-  /** Same, with session B in another client of the same JVM. */
-  @Test
-  void a_slow_listener_of_one_client_does_not_delay_the_listener_of_another_client() {
-    slowListenerNextTo(true);
-  }
-
-  private static void slowListenerNextTo(boolean otherClient) {
-    var label = otherClient ? "other_client" : "same_client";
-    try (var client = newClient(); var second = newClient()) {
-      var fastClient = otherClient ? second : client;
-      var alone = timeSession(fastClient, "alone-", 20);
+    var listenerThreads = Executors.newFixedThreadPool(2);
+    try (var client = newClient(builder -> builder.withListenerExecutor(listenerThreads))) {
+      var alone = timeSession(client, "alone-", 20, null);
 
       var slowCalls = new AtomicInteger();
-      var slow = new BlobCompletionListener() {
-        @Override
-        public void onSuccess(Blob blob) {
-          slowCalls.incrementAndGet();
-          sleep(1_000);
-        }
-
-        @Override
-        public void onError(BlobError blobError) {
-        }
-      };
-      var slowSession = openSession(client, slow);
+      var slowSession = openSession(client, slowListener(slowCalls, null));
       slowSession.submitTasks(copyTasks(slowSession, 40, "slow-"));
-      // let the slow session's outputs start to arrive
       await(Duration.ofSeconds(60), () -> slowCalls.get() > 0);
-      var busy = timeSession(fastClient, "busy-", 20);
-      metric("ConcurrencyIT", "fast_session_alone_ms_" + label, alone);
-      metric("ConcurrencyIT", "fast_session_next_to_slow_listener_ms_" + label, busy);
-      run(Duration.ofMinutes(3), "slow session", slowSession::awaitOutputsProcessed);
+      var busy = timeSession(client, "busy-", 20, null);
+      metric("ConcurrencyIT", "fast_session_alone_ms_same_client", alone);
+      metric("ConcurrencyIT", "fast_session_next_to_slow_listener_ms_same_client", busy);
+      within(Duration.ofSeconds(30), "cancel", slowSession.cancel());
       assertThat(busy).as("session B next to a slow listener, alone it took %d ms", alone).isLessThan(alone + 5_000);
+    } finally {
+      listenerThreads.shutdownNow();
     }
+  }
+
+  /**
+   * A slow listener in one client must not hold back the listener calls of another client: each client
+   * runs its listener calls on threads of its own. The two clients' listener threads are compared as
+   * objects, their names being the same in every client. The time session B takes, alone and next to
+   * the slow listener, is only recorded: it also depends on the load of the cluster.
+   */
+  @Test
+  void a_slow_listener_of_one_client_does_not_delay_the_listener_of_another_client() {
+    try (var slowClient = newClient(); var fastClient = newClient()) {
+      var alone = timeSession(fastClient, "alone-", 20, null);
+
+      var slowCalls = new AtomicInteger();
+      Set<Thread> slowThreads = ConcurrentHashMap.newKeySet();
+      var slowSession = openSession(slowClient, slowListener(slowCalls, slowThreads));
+      slowSession.submitTasks(copyTasks(slowSession, 40, "slow-"));
+      await(Duration.ofSeconds(60), () -> slowCalls.get() > 0);
+      Set<Thread> fastThreads = ConcurrentHashMap.newKeySet();
+      var busy = timeSession(fastClient, "busy-", 20, fastThreads);
+      metric("ConcurrencyIT", "fast_session_alone_ms_other_client", alone);
+      metric("ConcurrencyIT", "fast_session_next_to_slow_listener_ms_other_client", busy);
+      within(Duration.ofSeconds(30), "cancel", slowSession.cancel());
+      assertThat(fastThreads).as("threads that ran the listener of the other client").isNotEmpty()
+        .doesNotContainAnyElementsOf(slowThreads);
+    }
+  }
+
+  /** A listener that sleeps 1 s per output, counting its calls and recording their threads when asked. */
+  private static BlobCompletionListener slowListener(AtomicInteger calls, Set<Thread> threads) {
+    return new BlobCompletionListener() {
+      @Override
+      public void onSuccess(Blob blob) {
+        if (threads != null) threads.add(Thread.currentThread());
+        calls.incrementAndGet();
+        sleep(1_000);
+      }
+
+      @Override
+      public void onError(BlobError blobError) {
+      }
+    };
   }
 
   /**
@@ -204,12 +229,12 @@ class ConcurrencyIT {
    * load of the cluster, which the slow session's tasks raise (the compute plane may scale up meanwhile).
    */
   @Test
-  void a_slow_listener_does_not_slow_down_submissions_of_another_client() {
+  void a_slow_listener_runs_only_on_its_client_listener_threads() {
     try (var slowClient = newClient(); var other = newClient()) {
       var alone = timeSubmission(other, "alone-");
 
       var slowCalls = new AtomicInteger();
-      var listenerThreads = java.util.concurrent.ConcurrentHashMap.<String>newKeySet();
+      var listenerThreads = ConcurrentHashMap.<String>newKeySet();
       var slow = new BlobCompletionListener() {
         @Override
         public void onSuccess(Blob blob) {
@@ -271,15 +296,26 @@ class ConcurrencyIT {
     assertThat(closeMillis.get()).as("close() called from a listener").isNotNull().isLessThan(10_000L);
   }
 
-  private static long timeSession(ArmoniKClient client, String prefix, int tasks) {
+  private static long timeSession(ArmoniKClient client, String prefix, int tasks, Set<Thread> listenerThreads) {
     var start = System.nanoTime();
-    roundTrip(client, prefix, tasks);
+    roundTrip(client, prefix, tasks, listenerThreads);
     return millisSince(start);
   }
 
   /** Opens a session with its own listener, runs {@code tasks} copies and checks every output. */
   static void roundTrip(ArmoniKClient client, String prefix, int tasks) {
-    var listener = new RecordingListener();
+    roundTrip(client, prefix, tasks, null);
+  }
+
+  /** Same, recording the threads that ran the listener calls when {@code listenerThreads} is given. */
+  static void roundTrip(ArmoniKClient client, String prefix, int tasks, Set<Thread> listenerThreads) {
+    var listener = new RecordingListener() {
+      @Override
+      public void onSuccess(Blob blob) {
+        if (listenerThreads != null) listenerThreads.add(Thread.currentThread());
+        super.onSuccess(blob);
+      }
+    };
     var session = openSession(client, listener);
     var handles = session.submitTasks(copyTasks(session, tasks, prefix));
     session.awaitOutputsProcessed();

@@ -153,6 +153,19 @@ jobs:
             -p '{"spec":{"minReplicaCount":1,"maxReplicaCount":2}}'
           kubectl rollout status deployment/compute-plane-javadynamic -n armonik --timeout=180s
 
+      # The same runner hosts the control plane, its storage and monitoring: under the heaviest tests
+      # its liveness probe timed out and kubelet restarted it mid-run. The suite does not test that, so
+      # give the probes room: a control plane that hangs for good still fails them after 12 periods.
+      - name: Give the control plane probes room
+        run: |
+          kubectl patch deployment control-plane -n armonik --type json -p '[
+            {"op": "replace", "path": "/spec/template/spec/containers/0/livenessProbe/timeoutSeconds", "value": 10},
+            {"op": "replace", "path": "/spec/template/spec/containers/0/livenessProbe/failureThreshold", "value": 12},
+            {"op": "replace", "path": "/spec/template/spec/containers/0/readinessProbe/timeoutSeconds", "value": 10},
+            {"op": "replace", "path": "/spec/template/spec/containers/0/readinessProbe/failureThreshold", "value": 12}
+          ]'
+          kubectl rollout status deployment/control-plane -n armonik --timeout=300s
+
       - name: Point armonik.local at the ingress
         if: ${{ matrix.tls }}
         run: echo -e "$(kubectl get svc nginx -n armonik -o jsonpath={.status.loadBalancer.ingress[0].ip})\tarmonik.local" | sudo tee -a /etc/hosts
@@ -185,6 +198,8 @@ jobs:
           kubectl get events -n armonik --sort-by=.lastTimestamp > cluster-state/events.txt 2>&1 || true
           kubectl get hpa,scaledobjects -n armonik -o wide > cluster-state/scaling.txt 2>&1 || true
           kubectl describe deployment -n armonik compute-plane-javadynamic > cluster-state/compute-plane.txt 2>&1 || true
+          kubectl describe deployment -n armonik control-plane > cluster-state/control-plane.txt 2>&1 || true
+          kubectl top pods -n armonik > cluster-state/top.txt 2>&1 || true
           sudo find /var/log/pods/ -maxdepth 1 -iname 'armonik_*' -exec cp -rL '{}' cluster-state/pods/ ';' || true
           sudo chown -R "$USER" cluster-state
 

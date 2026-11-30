@@ -166,6 +166,27 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Tells a test that waited for an output the cluster never processed from one the client missed:
+      # task and result states in the control plane, agent and worker logs, pod restarts and scaling.
+      - name: Collect the cluster state and logs
+        if: failure()
+        run: |
+          mkdir -p cluster-state/pods
+          kubectl get pods -n armonik -o wide > cluster-state/pods.txt 2>&1 || true
+          kubectl get events -n armonik --sort-by=.lastTimestamp > cluster-state/events.txt 2>&1 || true
+          kubectl get hpa,scaledobjects -n armonik -o wide > cluster-state/scaling.txt 2>&1 || true
+          kubectl describe deployment -n armonik compute-plane-javadynamic > cluster-state/compute-plane.txt 2>&1 || true
+          sudo find /var/log/pods/ -maxdepth 1 -iname 'armonik_*' -exec cp -rL '{}' cluster-state/pods/ ';' || true
+          sudo chown -R "$USER" cluster-state
+
+      - name: Upload the cluster state and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-state-tls-${{ matrix.tls }}-mtls-${{ matrix.mtls }}
+          path: cluster-state
+          retention-days: 7
+
       - name: Upload the integration test reports
         if: always()
         uses: actions/upload-artifact@v4

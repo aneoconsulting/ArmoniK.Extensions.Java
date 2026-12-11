@@ -19,6 +19,7 @@ import fr.aneo.armonik.api.grpc.v1.results.ResultsGrpc;
 import fr.aneo.armonik.client.definition.blob.BlobData;
 import fr.aneo.armonik.client.definition.blob.BlobDefinition;
 import fr.aneo.armonik.client.definition.blob.InputBlobDefinition;
+import fr.aneo.armonik.client.internal.concurrent.Futures;
 import fr.aneo.armonik.client.internal.grpc.observers.DownloadBlobDataObserver;
 import fr.aneo.armonik.client.internal.grpc.observers.UploadBlobDataObserver;
 import fr.aneo.armonik.client.internal.retry.RetryableStreamOperation;
@@ -27,6 +28,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.concurrent.CompletionStage;
 
+import static fr.aneo.armonik.client.internal.grpc.mappers.BlobMapper.toDeleteResultsDataRequest;
 import static fr.aneo.armonik.client.internal.grpc.mappers.BlobMapper.toDownloadResultDataRequest;
 import static java.util.Objects.requireNonNull;
 
@@ -48,6 +50,7 @@ import static java.util.Objects.requireNonNull;
  * <ul>
  *   <li>Uploading data content to the cluster</li>
  *   <li>Downloading data content from the cluster</li>
+ *   <li>Deleting data content from the cluster while keeping the blob metadata</li>
  *   <li>Providing access to blob metadata asynchronously</li>
  * </ul>
  * <p>
@@ -234,6 +237,44 @@ public final class BlobHandle {
       resultsStub.downloadResultData(request, responseObserver);
 
       return responseObserver.content();
+    });
+  }
+
+  /**
+   * Deletes the data of this blob from the object storage of the ArmoniK cluster, keeping its metadata.
+   * <p>
+   * Once the data is deleted, the blob status becomes {@code RESULT_STATUS_DELETED} and its content can
+   * no longer be downloaded. Use it to free storage early, without waiting for the session to be purged.
+   * <p>
+   * The cluster skips blobs created with {@code manualDeletion} set (see
+   * {@link BlobDefinition#manualDeletion()}): their data stays in the object storage, where the
+   * client is responsible for removing it, and the returned stage still completes normally.
+   * <p>
+   * The request is sent once the last upload started on this handle has ended, successfully or not,
+   * since an upload completing after the deletion would store the data again. The cluster does not
+   * check whether a task still has to read or produce this blob: delete its data only once no task
+   * needs it.
+   *
+   * @return a completion stage that completes when the cluster has processed the deletion, or
+   *         completes exceptionally if the blob metadata could not be obtained or the request fails
+   * @see #downloadData()
+   * @see SessionHandle#purge()
+   */
+  public CompletionStage<Void> deleteData() {
+    return deferredReadiness().exceptionally(error -> null)
+                              .thenCompose(ignored -> deferredBlobInfo())
+                              .thenCompose(this::executeDeleteData);
+  }
+
+  private CompletionStage<Void> executeDeleteData(BlobInfo blobInfo) {
+    return channelPool.executeAsync(channel -> {
+      log.debug("Deleting blob data. SessionId: {}, BlobId: {}", sessionId.asString(), blobInfo.id().asString());
+
+      var resultsFutureStub = ResultsGrpc.newFutureStub(channel);
+      var request = toDeleteResultsDataRequest(sessionId, blobInfo.id());
+
+      return Futures.toCompletionStage(resultsFutureStub.deleteResultsData(request))
+                    .thenApply(response -> (Void) null);
     });
   }
 }

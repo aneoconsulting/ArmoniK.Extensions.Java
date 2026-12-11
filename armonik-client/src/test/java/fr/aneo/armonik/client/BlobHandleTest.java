@@ -15,6 +15,7 @@
  */
 package fr.aneo.armonik.client;
 
+import fr.aneo.armonik.api.grpc.v1.results.ResultsCommon.DeleteResultsDataRequest;
 import fr.aneo.armonik.api.grpc.v1.results.ResultsCommon.UploadResultDataRequest;
 import fr.aneo.armonik.api.grpc.v1.results.ResultsCommon.UploadResultDataResponse;
 import fr.aneo.armonik.api.grpc.v1.results.ResultsGrpc;
@@ -23,6 +24,7 @@ import fr.aneo.armonik.client.testutils.InProcessGrpcTestBase;
 import fr.aneo.armonik.client.testutils.ResultsGrpcMock;
 import io.grpc.BindableService;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
@@ -33,6 +35,7 @@ import java.io.ByteArrayOutputStream;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.IntStream;
@@ -157,6 +160,54 @@ class BlobHandleTest extends InProcessGrpcTestBase {
 
     // Then
     assertThat(content).isEqualTo("Hello World!".getBytes());
+  }
+
+  @Test
+  void should_delete_blob_data() {
+    // When
+    blobHandle.deleteData().toCompletableFuture().join();
+
+    // Then
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).hasSize(1);
+    var request = resultsGrpcMock.deleteResultsDataRequests.get(0);
+    assertThat(request.getSessionId()).isEqualTo(blobHandle.sessionId().asString());
+    assertThat(request.getResultIdList()).containsExactly("BlobId");
+  }
+
+  @Test
+  void should_wait_for_blob_info_before_deleting_blob_data() {
+    // Given
+    var deferredBlobInfo = new CompletableFuture<BlobInfo>();
+    var pendingBlobHandle = new BlobHandle(sessionId(), deferredBlobInfo, channelPool);
+
+    // When
+    var deletion = pendingBlobHandle.deleteData().toCompletableFuture();
+
+    // Then
+    assertThat(deletion).isNotDone();
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).isEmpty();
+
+    deferredBlobInfo.complete(blobInfo("PendingBlobId"));
+    deletion.join();
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).singleElement()
+                                                         .extracting(DeleteResultsDataRequest::getResultIdList)
+                                                         .isEqualTo(List.of("PendingBlobId"));
+  }
+
+  @Test
+  void should_fail_delete_blob_data_when_cluster_rejects_it() {
+    // Given
+    resultsGrpcMock.deleteResultsDataError = Status.PERMISSION_DENIED;
+
+    // When
+    var deletion = blobHandle.deleteData().toCompletableFuture();
+
+    // Then
+    assertThat(deletion).failsWithin(Duration.ofSeconds(2))
+                        .withThrowableThat()
+                        .havingRootCause()
+                        .isInstanceOf(StatusRuntimeException.class)
+                        .withMessageContaining("PERMISSION_DENIED");
   }
 
   @Override

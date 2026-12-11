@@ -239,7 +239,6 @@ public class ResultsGrpcMock extends ResultsGrpc.ResultsImplBase {
       return;
     }
     responseObserver.onNext(DeleteResultsDataResponse.newBuilder()
-                                                     .setSessionId(request.getSessionId())
                                                      .addAllResultId(request.getResultIdList())
                                                      .build());
     responseObserver.onCompleted();

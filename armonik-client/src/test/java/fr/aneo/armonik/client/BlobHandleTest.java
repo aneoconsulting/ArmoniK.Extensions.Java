@@ -195,6 +195,36 @@ class BlobHandleTest extends InProcessGrpcTestBase {
   }
 
   @Test
+  void should_wait_for_the_pending_upload_before_deleting_blob_data() {
+    // Given
+    var upload = new CompletableFuture<Void>();
+    blobHandle.readyWhen(upload);
+
+    // When
+    var deletion = blobHandle.deleteData().toCompletableFuture();
+
+    // Then
+    assertThat(deletion).isNotDone();
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).isEmpty();
+
+    upload.complete(null);
+    deletion.join();
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).hasSize(1);
+  }
+
+  @Test
+  void should_delete_blob_data_even_when_the_pending_upload_failed() {
+    // Given
+    blobHandle.readyWhen(CompletableFuture.failedFuture(new RuntimeException("upload failed")));
+
+    // When
+    blobHandle.deleteData().toCompletableFuture().join();
+
+    // Then
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).hasSize(1);
+  }
+
+  @Test
   void should_fail_delete_blob_data_when_cluster_rejects_it() {
     // Given
     resultsGrpcMock.deleteResultsDataError = Status.PERMISSION_DENIED;

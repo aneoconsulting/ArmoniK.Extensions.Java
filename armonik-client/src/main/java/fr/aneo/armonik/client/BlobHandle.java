@@ -243,22 +243,27 @@ public final class BlobHandle {
   /**
    * Deletes the data of this blob from the object storage of the ArmoniK cluster, keeping its metadata.
    * <p>
-   * Once the data is deleted, the blob status becomes {@code DeletedData} and its content can no
-   * longer be downloaded. Use it to free storage early, without waiting for the session to be purged.
+   * Once the data is deleted, the blob status becomes {@code RESULT_STATUS_DELETED} and its content can
+   * no longer be downloaded. Use it to free storage early, without waiting for the session to be purged.
    * <p>
    * The cluster skips blobs created with {@code manualDeletion} set (see
    * {@link BlobDefinition#manualDeletion()}): their data stays in the object storage, where the
    * client is responsible for removing it, and the returned stage still completes normally.
    * <p>
-   * The request is sent once the blob metadata is available. The cluster does not check whether a
-   * task still has to read or produce this blob: delete its data only once no task needs it.
+   * The request is sent once the last upload started on this handle has ended, successfully or not,
+   * since an upload completing after the deletion would store the data again. The cluster does not
+   * check whether a task still has to read or produce this blob: delete its data only once no task
+   * needs it.
    *
-   * @return a completion stage that completes when the cluster has processed the deletion
+   * @return a completion stage that completes when the cluster has processed the deletion, or
+   *         completes exceptionally if the blob metadata could not be obtained or the request fails
    * @see #downloadData()
    * @see SessionHandle#purge()
    */
   public CompletionStage<Void> deleteData() {
-    return deferredBlobInfo().thenCompose(this::executeDeleteData);
+    return deferredReadiness().exceptionally(error -> null)
+                              .thenCompose(ignored -> deferredBlobInfo())
+                              .thenCompose(this::executeDeleteData);
   }
 
   private CompletionStage<Void> executeDeleteData(BlobInfo blobInfo) {

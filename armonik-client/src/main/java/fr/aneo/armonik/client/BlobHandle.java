@@ -26,6 +26,7 @@ import fr.aneo.armonik.client.internal.retry.RetryableStreamOperation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 import static fr.aneo.armonik.client.internal.grpc.mappers.BlobMapper.toDeleteResultsDataRequest;
@@ -79,6 +80,7 @@ public final class BlobHandle {
   private final CompletionStage<BlobInfo> deferredBlobInfo;
   private final ChannelPool channelPool;
   private volatile CompletionStage<Void> deferredReadiness;
+  private volatile CompletableFuture<Void> deferredProcessing = CompletableFuture.completedFuture(null);
 
 
   /**
@@ -155,6 +157,36 @@ public final class BlobHandle {
    */
   void readyWhen(CompletionStage<?> stage) {
     deferredReadiness = stage.thenApply(ignored -> null);
+  }
+
+  /**
+   * Returns a stage that completes once the session's output watcher is done with this blob: the
+   * output reached a terminal state and the output listener returned for it, or the output was
+   * reported as failed. For a blob the watcher does not handle, it is already complete.
+   *
+   * @return the end of the processing of this blob by the output watcher
+   * @see #expectProcessing()
+   */
+  CompletionStage<Void> deferredProcessing() {
+    return deferredProcessing;
+  }
+
+  /**
+   * Marks this blob as an output the session's watcher will process, so that
+   * {@link #deferredProcessing()} waits for {@link #processed()}. Called before the handle is
+   * returned to the caller.
+   */
+  void expectProcessing() {
+    deferredProcessing = new CompletableFuture<>();
+  }
+
+  /**
+   * Signals that the session's output watcher is done with this blob.
+   *
+   * @see #deferredProcessing()
+   */
+  void processed() {
+    deferredProcessing.complete(null);
   }
 
   /**
@@ -250,10 +282,20 @@ public final class BlobHandle {
    * {@link BlobDefinition#manualDeletion()}): their data stays in the object storage, where the
    * client is responsible for removing it, and the returned stage still completes normally.
    * <p>
-   * The request is sent once the last upload started on this handle has ended, successfully or not,
-   * since an upload completing after the deletion would store the data again. The cluster does not
-   * check whether a task still has to read or produce this blob: delete its data only once no task
-   * needs it.
+   * The request waits for anything that would store the data again after the deletion, or fail
+   * because of it:
+   * <ul>
+   *   <li>the last upload started on this handle, which ends successfully or not;</li>
+   *   <li>for a task output, the end of its processing by the session: the task must have
+   *       completed it or failed, and the session's {@link BlobCompletionListener} must have
+   *       returned for it. A task completing its output after the deletion would store the data
+   *       again, and the listener could not download it.</li>
+   * </ul>
+   * The returned stage therefore never completes while the listener call for this output runs:
+   * do not wait for it inside the listener.
+   * <p>
+   * The cluster does not check whether a task still has to read this blob as an input: delete its
+   * data only once no task needs it.
    *
    * @return a completion stage that completes when the cluster has processed the deletion, or
    *         completes exceptionally if the blob metadata could not be obtained or the request fails
@@ -262,6 +304,7 @@ public final class BlobHandle {
    */
   public CompletionStage<Void> deleteData() {
     return deferredReadiness().exceptionally(error -> null)
+                              .thenCompose(ignored -> deferredProcessing)
                               .thenCompose(ignored -> deferredBlobInfo())
                               .thenCompose(this::executeDeleteData);
   }

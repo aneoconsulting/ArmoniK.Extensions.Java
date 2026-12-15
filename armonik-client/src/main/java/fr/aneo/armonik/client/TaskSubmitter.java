@@ -464,7 +464,10 @@ final class TaskSubmitter {
       allInputHandlesByName,
       allocation.outputHandlesByName()
     );
-    allocation.outputHandlesByName().values().forEach(output -> output.readyWhen(taskInfo));
+    allocation.outputHandlesByName().values().forEach(output -> {
+      output.readyWhen(taskInfo);
+      output.expectProcessing();
+    });
     watchOutputsOnceSubmitted(taskInfo, allocation.outputHandlesByName().values());
     return new PendingTask(blobDefinitions, blobInfos, blobHandles, inputReadinessByHandle(allocation, inputReadiness), allocation, allInputHandlesByName, deferredTaskCreation, payloadUpload, taskInfo, taskHandle);
   }
@@ -496,6 +499,7 @@ final class TaskSubmitter {
                                           .map(output -> output.deferredBlobInfo()
                                                                .thenAcceptAsync(blobInfo -> notifyFailedOutput(blobInfo, cause), listenerExecutor)
                                                                .exceptionally(ex -> null)
+                                                               .whenComplete((ignored, ex) -> output.processed())
                                                                .toCompletableFuture())
                                           .toArray(CompletableFuture[]::new));
   }

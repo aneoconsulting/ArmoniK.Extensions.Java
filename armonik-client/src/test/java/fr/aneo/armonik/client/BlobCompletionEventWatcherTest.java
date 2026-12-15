@@ -46,6 +46,7 @@ import static fr.aneo.armonik.client.TestDataFactory.sessionId;
 import static fr.aneo.armonik.client.testutils.EventsGrpcMock.ids;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static java.util.concurrent.CompletableFuture.failedFuture;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -702,6 +703,93 @@ class BlobCompletionEventWatcherTest extends InProcessGrpcTestBase {
     assertThat(resultsGrpcMock.listResultsRequests).hasSize(1);
   }
 
+  @Test
+  @DisplayName("should end the processing of a completed output only once its listener call has returned")
+  @Timeout(5)
+  void should_end_processing_after_listener_call() throws Exception {
+    // Given: listener calls that only run when asked
+    var info = blobInfo("out");
+    var queued = new LinkedBlockingQueue<Runnable>();
+    var watcher = watcher(listener, true, queued::add, 1000);
+    var handle = watchedHandle(info);
+
+    // When
+    watcher.enqueue(List.of(handle));
+    resultsGrpcMock.setStatus(info.id(), RESULT_STATUS_COMPLETED);
+    var call = queued.poll(3, SECONDS);
+
+    // Then
+    assertThat(call).isNotNull();
+    assertThat(handle.deferredProcessing().toCompletableFuture()).isNotDone();
+    call.run();
+    assertThat(handle.deferredProcessing().toCompletableFuture()).isDone();
+  }
+
+  @Test
+  @DisplayName("should end the processing of failed outputs, outputs nobody reads, and outputs whose id is unknown")
+  @Timeout(5)
+  void should_end_processing_of_unread_and_failed_outputs() throws Exception {
+    // Given
+    var aborted = blobInfo("aborted");
+    var completed = blobInfo("completed");
+    var abortedHandle = watchedHandle(aborted);
+    var completedHandle = watchedHandle(completed);
+    var unknownHandle = new BlobHandle(sessionId, failedFuture(new IllegalStateException("no id")), channelPool);
+    unknownHandle.expectProcessing();
+    var watcher = watcher(listener, false, Runnable::run, 1000);
+
+    // When
+    watcher.enqueue(List.of(abortedHandle, completedHandle, unknownHandle));
+    resultsGrpcMock.setStatus(aborted.id(), RESULT_STATUS_ABORTED);
+    resultsGrpcMock.setStatus(completed.id(), RESULT_STATUS_COMPLETED);
+    watcher.waitUntilIdle().toCompletableFuture().get(3, SECONDS);
+
+    // Then
+    assertThat(abortedHandle.deferredProcessing().toCompletableFuture()).isDone();
+    assertThat(completedHandle.deferredProcessing().toCompletableFuture()).isDone();
+    assertThat(unknownHandle.deferredProcessing().toCompletableFuture()).isDone();
+  }
+
+  @Test
+  @DisplayName("should end the processing of pending outputs when the pool is closed")
+  @Timeout(5)
+  void should_end_processing_when_pool_is_closed() throws Exception {
+    // Given: an output that never completes
+    var handle = watchedHandle(blobInfo("out"));
+    var watcher = watcher(listener, true, Runnable::run, 1000);
+    watcher.enqueue(List.of(handle));
+    waitFor(() -> eventsGrpcMock.openSubscriptions() == 1);
+
+    // When
+    channelPool.closeNow();
+
+    // Then
+    handle.deferredProcessing().toCompletableFuture().get(3, SECONDS);
+  }
+
+  @Test
+  @DisplayName("with a budget, should end the processing of an output only once its listener call has returned")
+  @Timeout(10)
+  void should_end_processing_after_listener_call_with_budget() throws Exception {
+    // Given
+    var info = blobInfo("out");
+    resultsGrpcMock.sizes.put(info.id().asString(), 10L);
+    var queued = new LinkedBlockingQueue<Runnable>();
+    var watcher = budgeted(sessionId, new DownloadBudget(100), queued::add, 100, Duration.ofMillis(10));
+    var handle = watchedHandle(info);
+
+    // When
+    watcher.enqueue(List.of(handle));
+    resultsGrpcMock.setStatus(info.id(), RESULT_STATUS_COMPLETED);
+    var call = queued.poll(3, SECONDS);
+
+    // Then
+    assertThat(call).isNotNull();
+    assertThat(handle.deferredProcessing().toCompletableFuture()).isNotDone();
+    call.run();
+    assertThat(handle.deferredProcessing().toCompletableFuture()).isDone();
+  }
+
   private BlobCompletionEventWatcher budgeted(SessionId session, DownloadBudget budget, Executor listenerExecutor, int sizeBatch, Duration sizeWindow) {
     return budgeted(session, budget, listenerExecutor, sizeBatch, sizeWindow, MIN_BACKOFF);
   }
@@ -730,6 +818,13 @@ class BlobCompletionEventWatcherTest extends InProcessGrpcTestBase {
 
   private BlobHandle handle(BlobInfo info) {
     return new BlobHandle(sessionId, completedFuture(info), channelPool);
+  }
+
+  /** A handle the watcher processes, as the outputs of a submitted task. */
+  private BlobHandle watchedHandle(BlobInfo info) {
+    var handle = handle(info);
+    handle.expectProcessing();
+    return handle;
   }
 
   /** Waits up to 3 seconds for a condition set by the watcher's threads. */

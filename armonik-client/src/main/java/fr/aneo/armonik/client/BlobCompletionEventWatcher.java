@@ -249,7 +249,7 @@ final class BlobCompletionEventWatcher {
       inFlight.incrementAndGet();
       handle.deferredBlobInfo().whenComplete((info, error) -> {
         if (error != null) {
-          done();
+          done(handle);
           return;
         }
         var id = info.id().asString();
@@ -642,7 +642,7 @@ final class BlobCompletionEventWatcher {
 
   private void completed(BlobHandle handle) {
     if (!downloadData) {
-      done();
+      done(handle);
       return;
     }
     if (sizesNeeded()) {
@@ -651,30 +651,30 @@ final class BlobCompletionEventWatcher {
             .exceptionally(error -> {
               logger.error("Could not hand a completed output to the listener. SessionId: {}", sessionId.asString(), error);
               downloadStarted();
-              done();
+              done(handle);
               return null;
             });
       return;
     }
     handle.deferredBlobInfo()
           .thenCompose(info -> handle.downloadData().handle((bytes, error) -> {
-            notify(error == null
+            notify(handle, error == null
               ? () -> listener.onSuccess(new BlobCompletionListener.Blob(info, bytes))
               : () -> listener.onError(new BlobCompletionListener.BlobError(info, error)));
             return null;
           }))
           .exceptionally(error -> {
             logger.error("Could not hand a completed output to the listener. SessionId: {}", sessionId.asString(), error);
-            done();
+            done(handle);
             return null;
           });
   }
 
   private void failed(BlobHandle handle, Throwable cause) {
     handle.deferredBlobInfo()
-          .thenAccept(info -> notify(() -> listener.onError(new BlobCompletionListener.BlobError(info, cause))))
+          .thenAccept(info -> notify(handle, () -> listener.onError(new BlobCompletionListener.BlobError(info, cause))))
           .exceptionally(error -> {
-            done();
+            done(handle);
             return null;
           });
   }
@@ -700,7 +700,7 @@ final class BlobCompletionEventWatcher {
     }
     if (closed) {
       downloadStarted();
-      notifyError(sizing.info(), clientClosed());
+      notifyError(sizing, clientClosed());
     } else if (batch != null) {
       readSizes(batch, minBackoffNanos);
     }
@@ -763,7 +763,7 @@ final class BlobCompletionEventWatcher {
             download(sizing, size);
           } else {
             downloadStarted();
-            notifyError(sizing.info(), new ArmoniKException("Blob is no longer available, its result was not found"));
+            notifyError(sizing, new ArmoniKException("Blob is no longer available, its result was not found"));
           }
         }
         return;
@@ -811,7 +811,7 @@ final class BlobCompletionEventWatcher {
   private void failSizing(List<Sizing> batch, Throwable cause) {
     for (var sizing : batch) {
       downloadStarted();
-      notifyError(sizing.info(), cause);
+      notifyError(sizing, cause);
     }
   }
 
@@ -838,13 +838,13 @@ final class BlobCompletionEventWatcher {
     }
     if (admission == null) {
       downloadStarted();
-      notifyError(sizing.info(), clientClosed());
+      notifyError(sizing, clientClosed());
       return;
     }
     admission.whenComplete((admitted, refused) -> {
       downloadStarted();
       if (refused != null) {
-        notifyError(sizing.info(), unwrap(refused));
+        notifyError(sizing, unwrap(refused));
         return;
       }
       Runnable release = () -> downloadBudget.release(size);
@@ -854,7 +854,7 @@ final class BlobCompletionEventWatcher {
       } catch (RuntimeException e) {
         data = CompletableFuture.failedFuture(e);
       }
-      data.whenComplete((bytes, error) -> notify(error == null
+      data.whenComplete((bytes, error) -> notify(sizing.handle(), error == null
         ? () -> listener.onSuccess(new BlobCompletionListener.Blob(sizing.info(), bytes))
         : () -> listener.onError(new BlobCompletionListener.BlobError(sizing.info(), error)), release));
     });
@@ -876,16 +876,16 @@ final class BlobCompletionEventWatcher {
     if (registration != null) registration.run();
   }
 
-  private void notifyError(BlobInfo info, Throwable cause) {
-    notify(() -> listener.onError(new BlobCompletionListener.BlobError(info, cause)));
+  private void notifyError(Sizing sizing, Throwable cause) {
+    notify(sizing.handle(), () -> listener.onError(new BlobCompletionListener.BlobError(sizing.info(), cause)));
   }
 
-  private void notify(Runnable call) {
-    notify(call, null);
+  private void notify(BlobHandle handle, Runnable call) {
+    notify(handle, call, null);
   }
 
   /** Runs a listener call on the listener executor, then {@code after}, if any, then counts the output as processed. */
-  private void notify(Runnable call, Runnable after) {
+  private void notify(BlobHandle handle, Runnable call, Runnable after) {
     Runnable counted = () -> {
       try {
         call.run();
@@ -893,7 +893,7 @@ final class BlobCompletionEventWatcher {
         logger.error("Listener threw an exception. SessionId: {}", sessionId.asString(), throwable);
       } finally {
         if (after != null) after.run();
-        done();
+        done(handle);
       }
     };
     try {
@@ -912,6 +912,12 @@ final class BlobCompletionEventWatcher {
   private void done() {
     inFlight.decrementAndGet();
     maybeSignalIdle();
+  }
+
+  /** Counts an output as processed: the watcher will neither report it nor download it anymore. */
+  private void done(BlobHandle handle) {
+    handle.processed();
+    done();
   }
 
   /**

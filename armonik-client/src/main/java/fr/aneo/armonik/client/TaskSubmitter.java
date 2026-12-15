@@ -424,8 +424,11 @@ final class TaskSubmitter {
     outputDefinitions.forEach(entry -> blobDefinitions.add(entry.getValue()));
 
     var blobInfos = blobDefinitions.stream().map(definition -> new CompletableFuture<BlobInfo>()).toList();
-    var blobHandles = blobInfos.stream().map(blobInfo -> new BlobHandle(sessionId, blobInfo, channelPool)).toList();
     var outputStart = 1 + inputDefinitions.size();
+    // Outputs are processed by the output watcher, which deleteData waits for
+    var blobHandles = IntStream.range(0, blobInfos.size())
+                               .mapToObj(i -> new BlobHandle(sessionId, blobInfos.get(i), channelPool, i >= outputStart))
+                               .toList();
     var allocation = new BlobHandlesAllocation(
       blobHandles.get(0),
       zip(inputDefinitions, blobHandles.subList(1, outputStart)),
@@ -496,6 +499,7 @@ final class TaskSubmitter {
                                           .map(output -> output.deferredBlobInfo()
                                                                .thenAcceptAsync(blobInfo -> notifyFailedOutput(blobInfo, cause), listenerExecutor)
                                                                .exceptionally(ex -> null)
+                                                               .whenComplete((ignored, ex) -> output.processed())
                                                                .toCompletableFuture())
                                           .toArray(CompletableFuture[]::new));
   }

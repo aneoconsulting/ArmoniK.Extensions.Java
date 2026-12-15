@@ -74,6 +74,9 @@ public class ResultsGrpcMock extends ResultsGrpc.ResultsImplBase {
   public volatile io.grpc.Status failingListResultsStatus = io.grpc.Status.UNAVAILABLE;
   /** Results ListResults omits, as if their record had been removed. */
   public final java.util.Set<String> missingResults = ConcurrentHashMap.newKeySet();
+  public final List<DeleteResultsDataRequest> deleteResultsDataRequests = new CopyOnWriteArrayList<>();
+  /** When set, DeleteResultsData fails with this status. */
+  public volatile io.grpc.Status deleteResultsDataError;
   /** Notified of every status set through {@link #setStatus}; kept across {@link #reset()}. */
   private final List<java.util.function.BiConsumer<String, ResultStatusOuterClass.ResultStatus>> statusListeners = new CopyOnWriteArrayList<>();
 
@@ -121,6 +124,8 @@ public class ResultsGrpcMock extends ResultsGrpc.ResultsImplBase {
     this.failingListResults.set(0);
     this.failingListResultsStatus = io.grpc.Status.UNAVAILABLE;
     this.missingResults.clear();
+    this.deleteResultsDataRequests.clear();
+    this.deleteResultsDataError = null;
   }
 
   /** Lists the results whose ids the filter names, as the watcher asks for their sizes. */
@@ -223,6 +228,19 @@ public class ResultsGrpcMock extends ResultsGrpc.ResultsImplBase {
                                                            .build())
                                  .toList());
     responseObserver.onNext(builder.build());
+    responseObserver.onCompleted();
+  }
+
+  @Override
+  public void deleteResultsData(DeleteResultsDataRequest request, StreamObserver<DeleteResultsDataResponse> responseObserver) {
+    deleteResultsDataRequests.add(request);
+    if (deleteResultsDataError != null) {
+      responseObserver.onError(deleteResultsDataError.asRuntimeException());
+      return;
+    }
+    responseObserver.onNext(DeleteResultsDataResponse.newBuilder()
+                                                     .addAllResultId(request.getResultIdList())
+                                                     .build());
     responseObserver.onCompleted();
   }
 

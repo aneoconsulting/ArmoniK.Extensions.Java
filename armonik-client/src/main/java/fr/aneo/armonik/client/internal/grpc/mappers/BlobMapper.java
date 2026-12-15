@@ -43,6 +43,13 @@ public final class BlobMapper {
                                        .build();
   }
 
+  public static DeleteResultsDataRequest toDeleteResultsDataRequest(SessionId sessionId, BlobId blobId) {
+    return DeleteResultsDataRequest.newBuilder()
+                                   .setSessionId(sessionId.asString())
+                                   .addResultId(blobId.asString())
+                                   .build();
+  }
+
   public static DownloadResultDataRequest toDownloadResultDataRequest(SessionId sessionId, BlobId blobId) {
     return DownloadResultDataRequest.newBuilder()
                                     .setSessionId(sessionId.asString()).setResultId(blobId.asString())

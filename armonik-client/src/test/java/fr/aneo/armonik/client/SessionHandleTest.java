@@ -700,6 +700,60 @@ class SessionHandleTest extends InProcessGrpcTestBase {
     assertThat(outputTaskListener.blobs).hasSize(1);
   }
 
+  @Test
+  @DisplayName("should delete the data of an output only once the task completed it and the listener returned")
+  void should_delete_output_data_once_processed() {
+    // Given
+    var deleteRequestsSeenByListener = new java.util.concurrent.CopyOnWriteArrayList<Integer>();
+    var listener = new BlobCompletionListenerMock() {
+      @Override
+      public void onSuccess(Blob blob) {
+        deleteRequestsSeenByListener.add(resultsGrpcMock.deleteResultsDataRequests.size());
+        super.onSuccess(blob);
+      }
+    };
+    var session = new SessionHandle(sessionInfo, listener, channelPool, TaskSubmissionBatching.DISABLED);
+    var output = session.submitTask(new TaskDefinition().withInput("input", InputBlobDefinition.from("data".getBytes()))
+                                                        .withOutput("output"))
+                        .outputs().get("output");
+    var outputId = idFrom(output);
+
+    // When
+    var deletion = output.deleteData().toCompletableFuture();
+
+    // Then: nothing is deleted while the task has not completed its output
+    assertThat(deletion).isNotDone();
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).isEmpty();
+
+    resultsGrpcMock.setDownloadContentFor(outputId, "result".getBytes());
+    resultsGrpcMock.setStatus(outputId, RESULT_STATUS_COMPLETED);
+    assertTimeoutPreemptively(Duration.ofSeconds(5), () -> deletion.join());
+    assertThat(listener.blobs).hasSize(1);
+    assertThat(listener.blobErrors).isEmpty();
+    assertThat(deleteRequestsSeenByListener).containsExactly(0);
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).singleElement()
+                                                         .satisfies(request -> assertThat(request.getResultIdList()).containsExactly(outputId.asString()));
+  }
+
+  @Test
+  @DisplayName("should delete the data of an output once its failed submission has been reported")
+  void should_delete_output_data_of_failed_submission() {
+    // Given
+    taskGrpcMock.submissionError = UNAVAILABLE.withDescription("Control plane is shutting down").asRuntimeException();
+    var output = sessionHandle.submitTask(new TaskDefinition().withInput("input", InputBlobDefinition.from("data".getBytes()))
+                                                              .withOutput("output"))
+                              .outputs().get("output");
+
+    // When
+    var deletion = output.deleteData().toCompletableFuture();
+    sessionHandle.flushSubmissions();
+
+    // Then
+    assertTimeoutPreemptively(Duration.ofSeconds(5), () -> deletion.join());
+    assertThat(outputTaskListener.blobErrors).hasSize(1);
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).hasSize(1);
+  }
+
   private BlobId idFrom(BlobHandle handle) {
     return handle.deferredBlobInfo().toCompletableFuture().join().id();
   }

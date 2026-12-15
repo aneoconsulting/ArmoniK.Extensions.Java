@@ -275,7 +275,7 @@ final class BlobCompletionEventWatcher {
           maybeSignalIdle();
         } else {
           // The count taken above now covers the listener call
-          failed(handle, clientClosed());
+          abandoned(handle, clientClosed());
         }
       });
     });
@@ -499,7 +499,7 @@ final class BlobCompletionEventWatcher {
     logger.error("Event stream of session {} failed, reporting {} outputs as failed", sessionId.asString(), ids.size(), cause);
     for (var id : ids) {
       var handle = take(id);
-      if (handle != null) failed(handle, new ArmoniKException("Could not watch the status of the output: " + cause, cause));
+      if (handle != null) abandoned(handle, new ArmoniKException("Could not watch the status of the output: " + cause, cause));
     }
   }
 
@@ -554,7 +554,7 @@ final class BlobCompletionEventWatcher {
     }
     for (var id : new ArrayList<>(pending.keySet())) {
       var handle = take(id);
-      if (handle != null) failed(handle, clientClosed());
+      if (handle != null) abandoned(handle, clientClosed());
     }
   }
 
@@ -668,6 +668,12 @@ final class BlobCompletionEventWatcher {
             done(handle);
             return null;
           });
+  }
+
+  /** Reports an output no longer watched before it reached a terminal state, its task possibly still running. */
+  private void abandoned(BlobHandle handle, Throwable cause) {
+    handle.processingAbandoned(cause);
+    failed(handle, cause);
   }
 
   private void failed(BlobHandle handle, Throwable cause) {

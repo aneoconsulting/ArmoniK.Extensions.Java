@@ -734,8 +734,7 @@ class BlobCompletionEventWatcherTest extends InProcessGrpcTestBase {
     var completed = blobInfo("completed");
     var abortedHandle = watchedHandle(aborted);
     var completedHandle = watchedHandle(completed);
-    var unknownHandle = new BlobHandle(sessionId, failedFuture(new IllegalStateException("no id")), channelPool);
-    unknownHandle.expectProcessing();
+    var unknownHandle = new BlobHandle(sessionId, failedFuture(new IllegalStateException("no id")), channelPool, true);
     var watcher = watcher(listener, false, Runnable::run, 1000);
 
     // When
@@ -751,9 +750,9 @@ class BlobCompletionEventWatcherTest extends InProcessGrpcTestBase {
   }
 
   @Test
-  @DisplayName("should end the processing of pending outputs when the pool is closed")
+  @DisplayName("should abandon the processing of pending outputs when the pool is closed, and of outputs enqueued afterwards")
   @Timeout(5)
-  void should_end_processing_when_pool_is_closed() throws Exception {
+  void should_abandon_processing_when_pool_is_closed() throws Exception {
     // Given: an output that never completes
     var handle = watchedHandle(blobInfo("out"));
     var watcher = watcher(listener, true, Runnable::run, 1000);
@@ -762,9 +761,34 @@ class BlobCompletionEventWatcherTest extends InProcessGrpcTestBase {
 
     // When
     channelPool.closeNow();
+    var late = watchedHandle(blobInfo("late"));
+    watcher.enqueue(List.of(late));
 
     // Then
-    handle.deferredProcessing().toCompletableFuture().get(3, SECONDS);
+    assertThat(handle.deferredProcessing().toCompletableFuture()).failsWithin(Duration.ofSeconds(3))
+                                                               .withThrowableThat().withMessageContaining("closed");
+    assertThat(late.deferredProcessing().toCompletableFuture()).failsWithin(Duration.ofSeconds(3))
+                                                             .withThrowableThat().withMessageContaining("closed");
+  }
+
+  @Test
+  @DisplayName("should abandon the processing of outputs whose status can no longer be watched")
+  @Timeout(5)
+  void should_abandon_processing_when_subscription_fails_for_good() throws Exception {
+    // Given
+    var handle = watchedHandle(blobInfo("out"));
+    eventsGrpcMock.failingSubscriptions.set(1);
+    eventsGrpcMock.failingStatus = Status.PERMISSION_DENIED;
+    var watcher = watcher(listener, false, Runnable::run, 1000);
+
+    // When
+    watcher.enqueue(List.of(handle));
+    watcher.waitUntilIdle().toCompletableFuture().get(3, SECONDS);
+
+    // Then
+    assertThat(handle.deferredProcessing().toCompletableFuture()).isCompletedExceptionally();
+    assertThat(handle.deferredProcessing().toCompletableFuture()).failsWithin(Duration.ZERO)
+                                                               .withThrowableThat().withMessageContaining("PERMISSION_DENIED");
   }
 
   @Test
@@ -822,9 +846,7 @@ class BlobCompletionEventWatcherTest extends InProcessGrpcTestBase {
 
   /** A handle the watcher processes, as the outputs of a submitted task. */
   private BlobHandle watchedHandle(BlobInfo info) {
-    var handle = handle(info);
-    handle.expectProcessing();
-    return handle;
+    return new BlobHandle(sessionId, completedFuture(info), channelPool, true);
   }
 
   /** Waits up to 3 seconds for a condition set by the watcher's threads. */

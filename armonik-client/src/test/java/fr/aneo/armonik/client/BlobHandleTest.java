@@ -225,6 +225,40 @@ class BlobHandleTest extends InProcessGrpcTestBase {
   }
 
   @Test
+  void should_wait_for_the_output_processing_before_deleting_blob_data() {
+    // Given
+    var output = new BlobHandle(sessionId(), completedFuture(blobInfo("OutputId")), channelPool, true);
+
+    // When
+    var deletion = output.deleteData().toCompletableFuture();
+
+    // Then
+    assertThat(deletion).isNotDone();
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).isEmpty();
+
+    output.processed();
+    deletion.join();
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).hasSize(1);
+  }
+
+  @Test
+  void should_not_delete_blob_data_of_an_output_no_longer_watched() {
+    // Given
+    var output = new BlobHandle(sessionId(), completedFuture(blobInfo("OutputId")), channelPool, true);
+    var deletion = output.deleteData().toCompletableFuture();
+
+    // When
+    output.processingAbandoned(new RuntimeException("client closed"));
+    output.processed();
+
+    // Then
+    assertThat(deletion).failsWithin(Duration.ofSeconds(2))
+                        .withThrowableThat()
+                        .withMessageContaining("before its task completed it or failed");
+    assertThat(resultsGrpcMock.deleteResultsDataRequests).isEmpty();
+  }
+
+  @Test
   void should_fail_delete_blob_data_when_cluster_rejects_it() {
     // Given
     resultsGrpcMock.deleteResultsDataError = Status.PERMISSION_DENIED;

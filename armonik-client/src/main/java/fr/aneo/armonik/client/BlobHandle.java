@@ -19,6 +19,7 @@ import fr.aneo.armonik.api.grpc.v1.results.ResultsGrpc;
 import fr.aneo.armonik.client.definition.blob.BlobData;
 import fr.aneo.armonik.client.definition.blob.BlobDefinition;
 import fr.aneo.armonik.client.definition.blob.InputBlobDefinition;
+import fr.aneo.armonik.client.exception.ArmoniKException;
 import fr.aneo.armonik.client.internal.concurrent.Futures;
 import fr.aneo.armonik.client.internal.grpc.observers.DownloadBlobDataObserver;
 import fr.aneo.armonik.client.internal.grpc.observers.UploadBlobDataObserver;
@@ -80,7 +81,7 @@ public final class BlobHandle {
   private final CompletionStage<BlobInfo> deferredBlobInfo;
   private final ChannelPool channelPool;
   private volatile CompletionStage<Void> deferredReadiness;
-  private volatile CompletableFuture<Void> deferredProcessing = CompletableFuture.completedFuture(null);
+  private final CompletableFuture<Void> deferredProcessing;
 
 
   /**
@@ -98,6 +99,21 @@ public final class BlobHandle {
    * @see SessionId
    */
   BlobHandle(SessionId sessionId, CompletionStage<BlobInfo> deferredBlobInfo, ChannelPool channelPool) {
+    this(sessionId, deferredBlobInfo, channelPool, false);
+  }
+
+  /**
+   * Creates a new blob handle, which the session's output watcher processes when {@code processedBySession}
+   * is set, as the outputs of a submitted task.
+   *
+   * @param sessionId          the identifier of the session that owns this blob
+   * @param deferredBlobInfo   a completion stage that will provide blob metadata when available
+   * @param channelPool        the gRPC channel pool for cluster communication
+   * @param processedBySession whether {@link #deferredProcessing()} waits for {@link #processed()}
+   * @throws NullPointerException if any parameter is null
+   */
+  BlobHandle(SessionId sessionId, CompletionStage<BlobInfo> deferredBlobInfo, ChannelPool channelPool, boolean processedBySession) {
+    this.deferredProcessing = processedBySession ? new CompletableFuture<>() : CompletableFuture.completedFuture(null);
     this.sessionId = requireNonNull(sessionId, "sessionId must not be null");
     this.deferredBlobInfo = requireNonNull(deferredBlobInfo, "deferredBlobInfo must no be null");
     this.channelPool = requireNonNull(channelPool, "chanelPool must not be null");
@@ -160,33 +176,35 @@ public final class BlobHandle {
   }
 
   /**
-   * Returns a stage that completes once the session's output watcher is done with this blob: the
-   * output reached a terminal state and the output listener returned for it, or the output was
-   * reported as failed. For a blob the watcher does not handle, it is already complete.
+   * Returns a stage that completes once the session is done with this output: the output reached a
+   * terminal state, or its task was not submitted, and the output listener returned for it. It fails
+   * when the session stopped watching the output before either, its task possibly still running.
+   * For a blob that is not a task output, it is already complete.
    *
-   * @return the end of the processing of this blob by the output watcher
-   * @see #expectProcessing()
+   * @return the end of the processing of this blob by the session
    */
   CompletionStage<Void> deferredProcessing() {
     return deferredProcessing;
   }
 
   /**
-   * Marks this blob as an output the session's watcher will process, so that
-   * {@link #deferredProcessing()} waits for {@link #processed()}. Called before the handle is
-   * returned to the caller.
-   */
-  void expectProcessing() {
-    deferredProcessing = new CompletableFuture<>();
-  }
-
-  /**
-   * Signals that the session's output watcher is done with this blob.
+   * Signals that the session is done with this output. Has no effect after {@link #processingAbandoned(Throwable)}.
    *
    * @see #deferredProcessing()
    */
   void processed() {
     deferredProcessing.complete(null);
+  }
+
+  /**
+   * Signals that the session stopped watching this output before it reached a terminal state.
+   *
+   * @param cause why the output is no longer watched
+   * @see #deferredProcessing()
+   */
+  void processingAbandoned(Throwable cause) {
+    deferredProcessing.completeExceptionally(
+      new ArmoniKException("The output stopped being watched before its task completed it or failed: " + cause.getMessage(), cause));
   }
 
   /**
@@ -291,14 +309,19 @@ public final class BlobHandle {
    *       returned for it. A task completing its output after the deletion would store the data
    *       again, and the listener could not download it.</li>
    * </ul>
-   * The returned stage therefore never completes while the listener call for this output runs:
-   * do not wait for it inside the listener.
+   * If the session stops watching the output before the task completed it or failed, because the
+   * client was closed or its status could no longer be watched, no deletion is sent and the
+   * returned stage fails, since the task could store the data again.
+   * <p>
+   * The returned stage never completes while the listener call for this output runs, and may wait
+   * for listener calls queued behind the current one: never block on it inside a listener call.
    * <p>
    * The cluster does not check whether a task still has to read this blob as an input: delete its
    * data only once no task needs it.
    *
    * @return a completion stage that completes when the cluster has processed the deletion, or
-   *         completes exceptionally if the blob metadata could not be obtained or the request fails
+   *         completes exceptionally if the output stopped being watched, the blob metadata could
+   *         not be obtained, or the request fails
    * @see #downloadData()
    * @see SessionHandle#purge()
    */

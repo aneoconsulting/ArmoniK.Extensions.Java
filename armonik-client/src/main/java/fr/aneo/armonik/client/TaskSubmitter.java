@@ -424,8 +424,11 @@ final class TaskSubmitter {
     outputDefinitions.forEach(entry -> blobDefinitions.add(entry.getValue()));
 
     var blobInfos = blobDefinitions.stream().map(definition -> new CompletableFuture<BlobInfo>()).toList();
-    var blobHandles = blobInfos.stream().map(blobInfo -> new BlobHandle(sessionId, blobInfo, channelPool)).toList();
     var outputStart = 1 + inputDefinitions.size();
+    // Outputs are processed by the output watcher, which deleteData waits for
+    var blobHandles = IntStream.range(0, blobInfos.size())
+                               .mapToObj(i -> new BlobHandle(sessionId, blobInfos.get(i), channelPool, i >= outputStart))
+                               .toList();
     var allocation = new BlobHandlesAllocation(
       blobHandles.get(0),
       zip(inputDefinitions, blobHandles.subList(1, outputStart)),
@@ -464,10 +467,7 @@ final class TaskSubmitter {
       allInputHandlesByName,
       allocation.outputHandlesByName()
     );
-    allocation.outputHandlesByName().values().forEach(output -> {
-      output.readyWhen(taskInfo);
-      output.expectProcessing();
-    });
+    allocation.outputHandlesByName().values().forEach(output -> output.readyWhen(taskInfo));
     watchOutputsOnceSubmitted(taskInfo, allocation.outputHandlesByName().values());
     return new PendingTask(blobDefinitions, blobInfos, blobHandles, inputReadinessByHandle(allocation, inputReadiness), allocation, allInputHandlesByName, deferredTaskCreation, payloadUpload, taskInfo, taskHandle);
   }
